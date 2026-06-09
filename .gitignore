@@ -1,0 +1,20 @@
+# Runtime secrets — never commit these
+.secret
+client_id.txt
+python_cmd.txt
+token_cache.json
+
+# Runtime data created by the app
+configs/
+manifests/
+logs/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp

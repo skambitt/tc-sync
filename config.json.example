@@ -1,0 +1,12 @@
+{
+  "_comment": "Copy to config.json and fill in your values. Remove this comment line.",
+  "local_root": "C:\\path\\to\\your\\local\\sync\\folder",
+  "trimble_connect": {
+    "project_id": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+    "folder_id": "yyyyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy",
+    "client_id": "your-oauth-client-id",
+    "redirect_uri": "http://localhost:8080/callback"
+  },
+  "manifest_path": "C:\\path\\to\\sync-manifest.json",
+  "log_file": "C:\\path\\to\\sync.log"
+}

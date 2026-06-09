@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="no">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TC Sync</title>
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg:       #0f0f1a;
+  --card:     #16213e;
+  --accent:   #4a90d9;
+  --success:  #4caf50;
+  --warn:     #ff9800;
+  --error:    #f44336;
+  --text:     #e0e0e0;
+  --muted:    #9e9e9e;
+  --border:   #2a2a4a;
+  --input-bg: #0f0f1a;
+  --r-card:   8px;
+  --r-input:  4px;
+}
+
+html, body {
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+  color: var(--text);
+  background: var(--bg);
+  padding: 32px 16px;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  padding: 16px;
+}
+
+input[type=text], input[type=password], textarea, select {
+  background: var(--input-bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--r-input);
+  padding: 7px 10px;
+  font-size: 13px;
+  width: 100%;
+  font-family: inherit;
+  transition: border-color 0.15s;
+}
+input:focus, textarea:focus, select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+textarea { resize: vertical; min-height: 60px; }
+
+label { display: block; margin-bottom: 4px; font-size: 12px; color: var(--muted); }
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-input);
+  background: var(--card);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 13px;
+  font-family: inherit;
+  transition: all 0.15s;
+  user-select: none;
+  white-space: nowrap;
+}
+.btn:hover { border-color: var(--accent); color: var(--accent); }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn.btn-primary, .btn.primary {
+  background: var(--accent); border-color: var(--accent); color: #fff;
+}
+.btn.btn-primary:hover, .btn.primary:hover {
+  background: #5aa0e9; border-color: #5aa0e9;
+}
+.btn.btn-secondary { border-color: var(--border); }
+
+h2 { font-size: 18px; margin-bottom: 16px; }
+h3 { font-size: 13px; }
+
+.spinner {
+  display: inline-block;
+  width: 12px; height: 12px;
+  border: 2px solid rgba(255,255,255,0.2);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: spin 0.6s linear infinite;
+  vertical-align: middle;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+::-webkit-scrollbar { width: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+</style>
+</head>
+<body>
+
+<div style="max-width:560px;margin:0 auto">
+  <h2 style="color:var(--accent)">TC Sync</h2>
+
+  <!-- Config section -->
+  <div class="card" style="margin-bottom:12px;padding:12px">
+    <h3 style="margin-bottom:10px;color:var(--accent)">Konfigurasjon</h3>
+    <div style="display:grid;gap:8px">
+      <div>
+        <label>TC-prosjekt</label>
+        <select id="sync-project-sel" style="width:100%">
+          <option value="">Laster...</option>
+        </select>
+      </div>
+      <div>
+        <label>TC-mappe</label>
+        <select id="sync-folder-sel" style="width:100%">
+          <option value="">Velg prosjekt først</option>
+        </select>
+        <div id="sync-new-folder-row" style="display:none;margin-top:6px;gap:6px;align-items:center">
+          <input type="text" id="sync-new-folder-name" placeholder="Nytt mappenavn" style="flex:1">
+          <button class="btn btn-secondary" id="sync-create-folder-btn" style="white-space:nowrap">Opprett</button>
+        </div>
+      </div>
+      <div>
+        <label>Lokal mappe</label>
+        <div style="display:flex;gap:6px">
+          <input type="text" id="sync-local-root" placeholder="C:\path\to\folder" style="flex:1">
+          <button class="btn btn-secondary" id="sync-browse-btn">Bla...</button>
+        </div>
+      </div>
+      <button class="btn btn-secondary" id="sync-save-config-btn" style="align-self:flex-start">Lagre konfigurasjon</button>
+      <p id="sync-config-status" style="font-size:12px;color:var(--muted)"></p>
+    </div>
+  </div>
+
+  <!-- Operation mode -->
+  <div class="card" style="margin-bottom:12px;padding:12px">
+    <h3 style="margin-bottom:10px;color:var(--accent)">Modus</h3>
+    <div style="display:flex;gap:16px;flex-wrap:wrap">
+      <label><input type="radio" name="sync-mode" value="full" checked> Full synkronisering</label>
+      <label><input type="radio" name="sync-mode" value="upload-only"> Last opp</label>
+      <label><input type="radio" name="sync-mode" value="download-only"> Last ned</label>
+    </div>
+  </div>
+
+  <!-- Force flags -->
+  <div class="card" style="margin-bottom:12px;padding:12px">
+    <h3 style="margin-bottom:10px;color:var(--accent)">Tving synkronisering</h3>
+    <div style="display:grid;gap:10px">
+      <div>
+        <div style="margin-bottom:4px;font-weight:500">Opplasting</div>
+        <label style="display:block;margin-bottom:4px">
+          <input type="checkbox" id="sync-force-upload-all"> Tving alle filer
+        </label>
+        <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:2px">Spesifikke filer (én relativ sti per linje):</label>
+        <textarea id="sync-force-upload-files" rows="3"
+          placeholder="mappe/fil.ifc&#10;annen-mappe/fil.dwg"
+          style="width:100%;font-size:12px;resize:vertical"></textarea>
+      </div>
+      <div>
+        <div style="margin-bottom:4px;font-weight:500">Nedlasting</div>
+        <label style="display:block;margin-bottom:4px">
+          <input type="checkbox" id="sync-force-download-all"> Tving alle filer
+        </label>
+        <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:2px">Spesifikke filer (én relativ sti per linje):</label>
+        <textarea id="sync-force-download-files" rows="3"
+          placeholder="mappe/fil.ifc&#10;annen-mappe/fil.dwg"
+          style="width:100%;font-size:12px;resize:vertical"></textarea>
+      </div>
+    </div>
+  </div>
+
+  <!-- Timing -->
+  <div class="card" style="margin-bottom:12px;padding:12px">
+    <h3 style="margin-bottom:10px;color:var(--accent)">Kjøretidspunkt</h3>
+    <div style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:8px">
+      <label><input type="radio" name="sync-timing" value="once" checked> Én gang</label>
+      <label><input type="radio" name="sync-timing" value="continuous"> Kontinuerlig</label>
+      <label><input type="radio" name="sync-timing" value="scheduled"> Planlagt</label>
+    </div>
+    <div id="sync-interval-row" style="display:none;align-items:center;gap:8px">
+      <label style="display:inline;margin:0;color:var(--muted)">Intervall:</label>
+      <select id="sync-interval-sel" style="width:auto">
+        <option value="5">5 min</option>
+        <option value="15" selected>15 min</option>
+        <option value="30">30 min</option>
+        <option value="60">60 min</option>
+      </select>
+      <span id="sync-next-run" style="font-size:12px;color:var(--muted)"></span>
+    </div>
+  </div>
+
+  <!-- Run controls -->
+  <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap">
+    <label style="display:flex;align-items:center;gap:4px">
+      <input type="checkbox" id="sync-dry-run"> Tørrkjøring
+    </label>
+    <button class="btn btn-primary" id="sync-run-btn">Kjør synkronisering</button>
+    <button class="btn btn-secondary" id="sync-stop-btn" style="display:none">Stopp</button>
+    <span id="sync-status-badge"
+      style="font-size:12px;padding:2px 8px;border-radius:12px;background:var(--border);color:var(--muted)">Ledig</span>
+  </div>
+
+  <!-- Last run stats -->
+  <div id="sync-stats-row" style="display:none;margin-bottom:12px;background:var(--card);border-radius:var(--r-card);padding:10px;font-size:12px">
+    <div style="display:flex;gap:16px;flex-wrap:wrap">
+      <span>⬆ <b id="stat-uploaded">0</b> lastet opp</span>
+      <span>⬇ <b id="stat-downloaded">0</b> lastet ned</span>
+      <span>↷ <b id="stat-skipped">0</b> hoppet over</span>
+      <span id="stat-conflict-wrap">⚠ <b id="stat-conflicts">0</b> konflikter</span>
+      <span id="stat-error-wrap">✗ <b id="stat-errors">0</b> feil</span>
+      <span id="stat-large-wrap" style="color:var(--warn)">⊘ <b id="stat-large">0</b> store filer hoppet over</span>
+    </div>
+    <div style="margin-top:4px;color:var(--muted)" id="stat-timestamp"></div>
+  </div>
+
+  <!-- Log table -->
+  <div>
+    <div style="font-size:12px;font-weight:500;margin-bottom:4px;color:var(--muted)">Logg (siste 10 kjøringer)</div>
+    <div id="sync-log-table" style="font-size:11px;font-family:monospace;background:var(--card);border-radius:var(--r-card);padding:8px;max-height:200px;overflow-y:auto"></div>
+  </div>
+
+</div>
+
+<script>
+// ── TC SYNC PANEL ──────────────────────────────────────────────────────────
+
+let _syncConfigPath   = null;
+let _syncRootFolderId = null;
+let _syncIntervalId   = null;
+let _syncNextRunAt    = null;
+let _syncRunning      = false;
+
+const _SYNC_SCHED_KEY = 'tcSync_scheduled';
+
+function _syncGetMode()     { return document.querySelector('input[name="sync-mode"]:checked')?.value || 'full'; }
+function _syncGetTiming()   { return document.querySelector('input[name="sync-timing"]:checked')?.value || 'once'; }
+function _syncGetInterval() { return parseInt(document.getElementById('sync-interval-sel').value) || 15; }
+
+async function syncLoadProjects() {
+  const sel = document.getElementById('sync-project-sel');
+  sel.innerHTML = '<option value="">Laster...</option>';
+  const r = await fetch('/trimble-projects');
+  const d = await r.json();
+  if (d.projects && d.projects.length) {
+    sel.innerHTML = '<option value="">Velg prosjekt</option>' +
+      d.projects.map(p => `<option value="${p.id}">${p.name}</option>`).join('');
+  } else {
+    sel.innerHTML = '<option value="">Ingen prosjekter funnet</option>';
+  }
+  const saved = localStorage.getItem('tcSync_projectId');
+  if (saved) { sel.value = saved; if (sel.value) syncLoadFolders(saved); }
+}
+
+async function syncLoadFolders(projectId) {
+  const sel = document.getElementById('sync-folder-sel');
+  sel.innerHTML = '<option value="">Laster mapper...</option>';
+  const r = await fetch(`/trimble-folders?project_id=${encodeURIComponent(projectId)}`);
+  const d = await r.json();
+  const folders = d.folders || [];
+  _syncRootFolderId = d.root_id || null;
+  sel.innerHTML = '<option value="">Velg mappe</option>' +
+    (_syncRootFolderId ? `<option value="${_syncRootFolderId}">[ Prosjektrot ]</option>` : '') +
+    folders.map(f => `<option value="${f.id}">${f.name}</option>`).join('') +
+    '<option value="__new__">+ Ny mappe...</option>';
+  const saved = localStorage.getItem('tcSync_folderId');
+  if (saved) sel.value = saved;
+}
+
+document.getElementById('sync-project-sel').addEventListener('change', function () {
+  localStorage.setItem('tcSync_projectId', this.value);
+  if (this.value) syncLoadFolders(this.value);
+  else document.getElementById('sync-folder-sel').innerHTML = '<option value="">Velg prosjekt først</option>';
+});
+
+document.getElementById('sync-folder-sel').addEventListener('change', function () {
+  const newRow = document.getElementById('sync-new-folder-row');
+  if (this.value === '__new__') {
+    newRow.style.display = 'flex';
+  } else {
+    newRow.style.display = 'none';
+    if (this.value) localStorage.setItem('tcSync_folderId', this.value);
+  }
+});
+
+document.getElementById('sync-create-folder-btn').addEventListener('click', async () => {
+  const projectId = document.getElementById('sync-project-sel').value;
+  const name = document.getElementById('sync-new-folder-name').value.trim();
+  const configStatus = document.getElementById('sync-config-status');
+  if (!name || !projectId) return;
+  if (!_syncRootFolderId) {
+    configStatus.textContent = 'Velg et prosjekt og last mapper før du oppretter.';
+    return;
+  }
+  configStatus.textContent = 'Oppretter mappe...';
+  try {
+    const r = await fetch('/sync/create-folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project_id: projectId, parent_folder_id: _syncRootFolderId, folder_name: name }),
+    });
+    const d = await r.json();
+    if (r.ok) {
+      configStatus.textContent = `Mappe "${d.name}" opprettet (id: ${d.id})`;
+      await syncLoadFolders(projectId);
+      document.getElementById('sync-folder-sel').value = d.id;
+      localStorage.setItem('tcSync_folderId', d.id);
+      document.getElementById('sync-new-folder-row').style.display = 'none';
+    } else {
+      configStatus.textContent = `Feil: ${d.detail || r.status}`;
+    }
+  } catch (e) {
+    configStatus.textContent = `Nettverksfeil: ${e.message}`;
+  }
+});
+
+document.getElementById('sync-browse-btn').addEventListener('click', async () => {
+  try {
+    const r = await fetch('/browse-folder');
+    const d = await r.json();
+    if (d.path) {
+      document.getElementById('sync-local-root').value = d.path;
+      localStorage.setItem('tcSync_localRoot', d.path);
+    } else if (d.error) {
+      document.getElementById('sync-config-status').textContent = `Mappevelger feilet: ${d.error}`;
+    }
+  } catch (_) {
+    document.getElementById('sync-config-status').textContent = 'Mappevelger utilgjengelig — skriv inn stien manuelt.';
+  }
+});
+
+document.getElementById('sync-local-root').addEventListener('change', function () {
+  localStorage.setItem('tcSync_localRoot', this.value);
+});
+
+document.getElementById('sync-save-config-btn').addEventListener('click', async () => {
+  const projectId  = document.getElementById('sync-project-sel').value;
+  const folderId   = document.getElementById('sync-folder-sel').value;
+  const localRoot  = document.getElementById('sync-local-root').value.trim();
+  const status     = document.getElementById('sync-config-status');
+  if (!projectId || !folderId || folderId === '__new__' || !localRoot) {
+    status.textContent = 'Fyll inn prosjekt, mappe og lokal mappe.';
+    return;
+  }
+  status.textContent = 'Lagrer...';
+  try {
+    const r = await fetch('/sync/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project_id: projectId, folder_id: folderId, local_root: localRoot }),
+    });
+    const d = await r.json();
+    if (r.ok) {
+      _syncConfigPath = d.config_path;
+      localStorage.setItem('tcSync_configPath', _syncConfigPath);
+      status.textContent = 'Konfigurasjon lagret.';
+    } else {
+      status.textContent = `Feil: ${d.detail || r.status}`;
+    }
+  } catch (e) {
+    status.textContent = `Nettverksfeil: ${e.message}`;
+  }
+});
+
+document.getElementById('sync-force-upload-all').addEventListener('change', function () {
+  document.getElementById('sync-force-upload-files').disabled = this.checked;
+  if (this.checked) document.getElementById('sync-force-upload-files').value = '';
+});
+document.getElementById('sync-force-download-all').addEventListener('change', function () {
+  document.getElementById('sync-force-download-files').disabled = this.checked;
+  if (this.checked) document.getElementById('sync-force-download-files').value = '';
+});
+
+document.querySelectorAll('input[name="sync-timing"]').forEach(r => {
+  r.addEventListener('change', syncUpdateTimingUI);
+});
+
+function syncUpdateTimingUI() {
+  const timing    = _syncGetTiming();
+  const intervalRow = document.getElementById('sync-interval-row');
+  const stopBtn   = document.getElementById('sync-stop-btn');
+  intervalRow.style.display = (timing !== 'once') ? 'flex' : 'none';
+  if (timing === 'once') {
+    stopBtn.style.display = 'none';
+    _syncClearInterval();
+  }
+}
+
+function _syncClearInterval() {
+  if (_syncIntervalId) { clearInterval(_syncIntervalId); _syncIntervalId = null; }
+  _syncNextRunAt = null;
+  document.getElementById('sync-next-run').textContent = '';
+  if (_syncGetTiming() !== 'scheduled') {
+    localStorage.removeItem(_SYNC_SCHED_KEY);
+  }
+}
+
+function _syncSetBadge(text, color) {
+  const b = document.getElementById('sync-status-badge');
+  b.textContent = text;
+  b.style.background = color || 'var(--border)';
+  b.style.color = color ? '#fff' : 'var(--muted)';
+}
+
+function _syncUpdateNextRun() {
+  if (!_syncNextRunAt) return;
+  const secs = Math.round((_syncNextRunAt - Date.now()) / 1000);
+  const el = document.getElementById('sync-next-run');
+  if (secs > 0) {
+    const m = Math.floor(secs / 60), s = secs % 60;
+    el.textContent = `Neste: ${m}m ${s}s`;
+  } else {
+    el.textContent = '';
+  }
+}
+
+function _syncShowStats(entry) {
+  const row = document.getElementById('sync-stats-row');
+  row.style.display = '';
+  document.getElementById('stat-uploaded').textContent   = entry.uploaded   ?? 0;
+  document.getElementById('stat-downloaded').textContent = entry.downloaded ?? 0;
+  document.getElementById('stat-skipped').textContent    = entry.skipped    ?? 0;
+  document.getElementById('stat-conflicts').textContent  = entry.conflicts  ?? 0;
+  document.getElementById('stat-errors').textContent     = entry.errors     ?? 0;
+  document.getElementById('stat-large').textContent      = entry.large_skipped ?? 0;
+  const ts = entry.timestamp ? new Date(entry.timestamp).toLocaleString('no-NO') : '';
+  document.getElementById('stat-timestamp').textContent  = ts ? `Kjørt: ${ts}` : '';
+  document.getElementById('stat-error-wrap').style.color  = (entry.errors   > 0) ? 'var(--error)' : '';
+  document.getElementById('stat-large-wrap').style.display = (entry.large_skipped > 0) ? '' : 'none';
+}
+
+async function _syncRefreshLog() {
+  const projectId = document.getElementById('sync-project-sel').value;
+  const folderId  = document.getElementById('sync-folder-sel').value;
+  if (!projectId || !folderId || folderId === '__new__') return;
+  try {
+    const r = await fetch(`/sync/log?project_id=${encodeURIComponent(projectId)}&folder_id=${encodeURIComponent(folderId)}&n=10`);
+    const d = await r.json();
+    const table = document.getElementById('sync-log-table');
+    if (!d.entries || !d.entries.length) {
+      table.textContent = 'Ingen kjøringer ennå.';
+      return;
+    }
+    table.innerHTML = d.entries.slice().reverse().map(e => {
+      const ts   = e.timestamp ? new Date(e.timestamp).toLocaleString('no-NO') : '?';
+      const mode = e.mode || '?';
+      const dry  = e.dry_run ? ' (tørr)' : '';
+      return `<div style="padding:2px 0;border-bottom:1px solid var(--border)">`
+           + `${ts} · ${mode}${dry} · ⬆${e.uploaded} ⬇${e.downloaded} ↷${e.skipped} ✗${e.errors}`
+           + `</div>`;
+    }).join('');
+    _syncShowStats(d.entries[d.entries.length - 1]);
+  } catch (_) {}
+}
+
+async function syncExecuteOnce() {
+  let configPath = _syncConfigPath || localStorage.getItem('tcSync_configPath');
+  if (!configPath) {
+    const projectId = document.getElementById('sync-project-sel').value;
+    const folderId  = document.getElementById('sync-folder-sel').value;
+    const localRoot = document.getElementById('sync-local-root').value.trim();
+    const status    = document.getElementById('sync-config-status');
+    if (!projectId || !folderId || folderId === '__new__' || !localRoot) {
+      status.textContent = 'Fyll inn prosjekt, mappe og lokal mappe.';
+      status.style.color = 'var(--error)';
+      return;
+    }
+    status.textContent = 'Lagrer konfigurasjon...';
+    status.style.color = '';
+    try {
+      const cr = await fetch('/sync/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project_id: projectId, folder_id: folderId, local_root: localRoot }),
+      });
+      const cd = await cr.json();
+      if (!cr.ok) { status.textContent = `Feil ved lagring: ${cd.detail || cr.status}`; status.style.color = 'var(--error)'; return; }
+      _syncConfigPath = cd.config_path;
+      localStorage.setItem('tcSync_configPath', _syncConfigPath);
+      configPath = _syncConfigPath;
+      status.textContent = 'Konfigurasjon lagret.';
+      status.style.color = '';
+    } catch (e) {
+      document.getElementById('sync-config-status').textContent = `Nettverksfeil: ${e.message}`;
+      document.getElementById('sync-config-status').style.color = 'var(--error)';
+      return;
+    }
+  }
+  if (_syncRunning) return;
+  _syncRunning = true;
+  _syncSetBadge('Kjører...', 'var(--accent)');
+  document.getElementById('sync-run-btn').disabled = true;
+
+  const forceUploadFiles = document.getElementById('sync-force-upload-files').value
+    .split('\n').map(s => s.trim()).filter(Boolean);
+  const forceDownloadFiles = document.getElementById('sync-force-download-files').value
+    .split('\n').map(s => s.trim()).filter(Boolean);
+
+  const body = {
+    config_path:          configPath,
+    mode:                 _syncGetMode(),
+    dry_run:              document.getElementById('sync-dry-run').checked,
+    force_upload_all:     document.getElementById('sync-force-upload-all').checked,
+    force_upload_files:   forceUploadFiles,
+    force_download_all:   document.getElementById('sync-force-download-all').checked,
+    force_download_files: forceDownloadFiles,
+  };
+
+  try {
+    const r = await fetch('/sync/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const d = await r.json();
+    if (!r.ok || d.status === 'error') {
+      _syncSetBadge('Feil', 'var(--error)');
+      const detail = d.stderr || d.stdout || d.detail || JSON.stringify(d);
+      document.getElementById('sync-log-table').innerHTML =
+        `<div style="color:var(--error);white-space:pre-wrap;font-size:11px;max-height:200px;overflow:auto">${detail.slice(0, 2000)}</div>`;
+    } else {
+      _syncSetBadge('Ledig', null);
+      if (d.last_entry) {
+        _syncShowStats(d.last_entry);
+        await _syncRefreshLog();
+      } else if (d.stdout) {
+        document.getElementById('sync-log-table').innerHTML =
+          `<pre style="white-space:pre-wrap;font-size:11px;color:var(--text)">${d.stdout.slice(0, 4000)}</pre>`;
+      } else {
+        await _syncRefreshLog();
+      }
+    }
+  } catch (e) {
+    _syncSetBadge('Nettverksfeil', 'var(--error)');
+  } finally {
+    _syncRunning = false;
+    document.getElementById('sync-run-btn').disabled = false;
+  }
+}
+
+document.getElementById('sync-run-btn').addEventListener('click', async () => {
+  const timing = _syncGetTiming();
+  if (timing === 'once') {
+    await syncExecuteOnce();
+  } else {
+    _syncClearInterval();
+    const ms = _syncGetInterval() * 60 * 1000;
+    await syncExecuteOnce();
+    _syncNextRunAt = Date.now() + ms;
+    _syncIntervalId = setInterval(async () => {
+      _syncNextRunAt = Date.now() + ms;
+      await syncExecuteOnce();
+    }, ms);
+    document.getElementById('sync-stop-btn').style.display = '';
+    if (timing === 'scheduled') {
+      localStorage.setItem(_SYNC_SCHED_KEY, JSON.stringify({
+        intervalMin: _syncGetInterval(),
+        startedAt: Date.now(),
+      }));
+    }
+  }
+});
+
+document.getElementById('sync-stop-btn').addEventListener('click', () => {
+  _syncClearInterval();
+  _syncSetBadge('Ledig', null);
+  document.getElementById('sync-stop-btn').style.display = 'none';
+  localStorage.removeItem(_SYNC_SCHED_KEY);
+});
+
+setInterval(_syncUpdateNextRun, 1000);
+
+document.addEventListener('DOMContentLoaded', async () => {
+  const savedRoot = localStorage.getItem('tcSync_localRoot');
+  if (savedRoot) document.getElementById('sync-local-root').value = savedRoot;
+  _syncConfigPath = localStorage.getItem('tcSync_configPath');
+
+  await syncLoadProjects();
+  syncUpdateTimingUI();
+  await _syncRefreshLog();
+
+  const savedSched = localStorage.getItem(_SYNC_SCHED_KEY);
+  if (savedSched && _syncGetTiming() !== 'scheduled') {
+    document.querySelector('input[name="sync-timing"][value="scheduled"]').checked = true;
+    syncUpdateTimingUI();
+  }
+  if (savedSched && !_syncIntervalId) {
+    try {
+      const s = JSON.parse(savedSched);
+      const ms = s.intervalMin * 60 * 1000;
+      document.getElementById('sync-interval-sel').value = s.intervalMin;
+      _syncNextRunAt = s.startedAt + ms;
+      if (_syncNextRunAt < Date.now()) await syncExecuteOnce();
+      _syncIntervalId = setInterval(async () => {
+        _syncNextRunAt = Date.now() + ms;
+        await syncExecuteOnce();
+      }, ms);
+      document.getElementById('sync-stop-btn').style.display = '';
+    } catch (_) {}
+  }
+});
+</script>
+</body>
+</html>
