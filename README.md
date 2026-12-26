@@ -1,6 +1,8 @@
 # tc-sync
 
-Syncs a local folder with a [Trimble Connect](https://connect.trimble.com) project folder. Runs as a small local web app — double-click `start.bat` to launch, use the browser UI to configure and run syncs.
+**Version:** 1.2 (2026-12-26)
+
+Syncs local folders with [Trimble Connect](https://connect.trimble.com) project folders. Runs as a small local web app — double-click `start.bat` to launch, use the browser UI to configure and run syncs.
 
 ## Requirements
 
@@ -24,10 +26,10 @@ These files are local only and are listed in `.gitignore`.
 ## Usage
 
 1. Double-click `start.bat` — the browser opens to `http://localhost:8765`
-2. Select your **TC project** and **TC folder** (or choose `[ Prosjektrot ]` to sync directly to the project root)
-3. Enter or browse to your **local folder**
-4. Click **Lagre konfigurasjon** to save
-5. Click **Kjør synkronisering** to sync
+2. Select your **TC project**
+3. For each folder pair: enter or browse to the **local folder** and choose the **TC folder** (`[ Prosjektrot ]` is the project root). **+ Legg til mapping** adds a pair
+4. Tick **Tørrkjøring** (dry run) and click **Kjør synkronisering**. Read what would be uploaded and downloaded
+5. Untick it and run again to sync. Your folder pairs are saved each time you run
 
 Use **Tørrkjøring** (dry run) to preview what would be uploaded/downloaded without writing anything.
 
@@ -37,6 +39,16 @@ Use **Tørrkjøring** (dry run) to preview what would be uploaded/downloaded wit
 - Conflict (file changed on both sides): local copy renamed with a `(local conflict YYYY-MM-DD)` suffix, TC version downloaded
 - Deletions are **not** synced — files only accumulate
 - Empty TC folders are created locally on download
+- A file you edit during a run is kept as a conflict copy, not overwritten
+- If a TC folder cannot be read, that folder pair stops with an error and nothing in it is synced
+- Files over 5 GB are skipped. Each upload must finish within 90 minutes (Trimble's limit)
+- A file is held open while it uploads, so other programs may be unable to replace it until it is done
+- A run continues if you close the browser page, but not if you close the black window
+
+## Upgrading from the first release
+
+- Enter your folder pairs again: they are now saved per project. The sync history of each pair is kept
+- Do a dry run first: files over 5 MB used to be skipped and will now be uploaded
 
 ## Credentials security
 

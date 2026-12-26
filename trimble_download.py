@@ -27,6 +27,7 @@ from pathlib import Path
 import requests
 
 from trimble_upload import (
+    TIMEOUT,
     TOKENS_FILE,
     _MASTER_BASE,
     _get_credentials,
@@ -58,7 +59,7 @@ def _list_projects(token: str) -> list:
 
     # Fetch regions list — this is the authoritative source of all API bases
     try:
-        r = requests.get(f"{_MASTER_BASE}/regions", headers=headers)
+        r = requests.get(f"{_MASTER_BASE}/regions", headers=headers, timeout=TIMEOUT)
         if not r.ok:
             print(f"\nWARNING: Could not fetch regions ({r.status_code}): {r.text}")
             regions = []
@@ -87,7 +88,7 @@ def _list_projects(token: str) -> list:
 
     for base in bases_to_query:
         try:
-            r = requests.get(f"{base}/projects", headers=headers)
+            r = requests.get(f"{base}/projects", headers=headers, timeout=TIMEOUT)
             if not r.ok:
                 # 401/403 on a regional endpoint just means no access there — not an error
                 if r.status_code not in (401, 403):
@@ -145,7 +146,7 @@ def _list_folder_contents(folder_id: str, base: str, token: str,
     url = f"{base}/folders/{folder_id}/items"
 
     try:
-        r = requests.get(url, headers=headers)
+        r = requests.get(url, headers=headers, timeout=TIMEOUT)
     except Exception as e:
         print(f"\nWARNING: Exception fetching folder contents: {e}")
         return [], []
@@ -190,7 +191,7 @@ def _get_download_url(file_id: str, version_id: str, base: str,
     params = {"versionId": version_id} if version_id else {}
 
     try:
-        r = requests.get(url, headers=headers, params=params)
+        r = requests.get(url, headers=headers, params=params, timeout=TIMEOUT)
     except Exception as e:
         print(f"\nWARNING: Exception requesting download URL: {e}")
         return None
@@ -239,15 +240,17 @@ def _resolve_local_path(file_name: str, output_dir: Path) -> Path | None:
         print("  Invalid choice — enter O, S, or R.")
 
 
-def _download_file(download_url: str, dest: Path, file_name: str) -> int:
+def _download_file(download_url: str, dest: Path, file_name: str, before_replace=None) -> int:
     """Stream-download from download_url to dest.
 
     Shows percentage progress if Content-Length is present.
+    before_replace: called when the download is complete, just before dest is written. An OSError
+        from it stops the replacement.
     Returns the number of bytes written.
     Raises RuntimeError on HTTP or IO failure.
     """
     try:
-        r = requests.get(download_url, stream=True)
+        r = requests.get(download_url, stream=True, timeout=TIMEOUT)
     except Exception as e:
         raise RuntimeError(f"Download request failed: {e}")
 
@@ -277,6 +280,8 @@ def _download_file(download_url: str, dest: Path, file_name: str) -> int:
         if total:
             print()  # newline after progress
 
+        if before_replace:
+            before_replace()
         # Atomic rename
         shutil.move(str(tmp_path), str(dest))
     except OSError as e:

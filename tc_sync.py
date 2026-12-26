@@ -5,10 +5,11 @@ Walks both sides, computes the minimal set of actions, and executes them.
 Designed to run as a scheduled task. Invoke with --dry-run to preview.
 
 Usage:
-    python src/tc_sync.py --dry-run
-    python src/tc_sync.py --config path/to/config.json
-    python src/tc_sync.py --upload-only
-    python src/tc_sync.py --reauth
+    python tc_sync.py --dry-run
+    python tc_sync.py --config path/to/config.json
+    python tc_sync.py --config path/to/config.json --mapping-index 0
+    python tc_sync.py --upload-only
+    python tc_sync.py --reauth
 """
 
 import argparse
@@ -16,14 +17,15 @@ import json
 import logging
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-# Reference scripts live in samples/ — add to path before importing.
+# The Trimble Connect client lives beside this file.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import requests  # noqa: E402 — must follow sys.path setup
-from trimble_upload import get_valid_token, _get_regional_base_url, upload_ifc
+from trimble_upload import TIMEOUT, __version__, get_valid_token, _get_regional_base_url, upload_ifc
 from trimble_download import _list_projects, _get_project_root_folder_id, _get_download_url, _download_file
 
 logging.basicConfig(
@@ -48,6 +50,10 @@ def load_config(config_path: str) -> dict:
     except json.JSONDecodeError as e:
         logging.critical("Config file is not valid JSON: %s", e)
         sys.exit(1)
+
+    # Multi-mapping format — extraction and validation happen in main()
+    if "mappings" in cfg:
+        return cfg
 
     required_top = ["local_root", "manifest_path", "log_file"]
     for key in required_top:
@@ -89,17 +95,61 @@ def save_manifest(manifest: dict, manifest_path: str) -> None:
     tmp_path = manifest_path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
-    os.replace(tmp_path, manifest_path)
+    for wait in (0.2, 1, None):  # OneDrive or antivirus can hold the file for a moment
+        try:
+            os.replace(tmp_path, manifest_path)
+            return
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
+def lock_run(manifest_path: str):
+    """Take the lock for this folder pair. Returns the open lock file, or None if another run has it.
+
+    The operating system releases the lock when the process ends, also after a crash.
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(manifest_path)), exist_ok=True)
+    f = open(manifest_path + ".lock", "a+")
+    f.seek(0)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
 
 
 def write_run_log(cfg: dict, stats: dict, mode: str) -> None:
+    label = cfg.get("_label", "")
     entry = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "mode": mode,
+        "mapping_label": label,
+        "version": __version__,
         **stats,
+    }
+    summary = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "type": "mapping_summary",
+        "mapping_label": label,
+        "uploaded": stats.get("uploaded", 0),
+        "downloaded": stats.get("downloaded", 0),
+        "errors": stats.get("errors", 0),
+        "skipped": stats.get("skipped", 0),
+        "conflicts": stats.get("conflicts", 0),
     }
     with open(cfg["log_file"], "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
+        # Only for mappings[] configs: readers of a flat config's log take the last line as the run.
+        if "_label" in cfg:
+            f.write(json.dumps(summary) + "\n")
 
 
 # ---------------------------------------------------------------------------
@@ -124,16 +174,19 @@ def walk_local_tree(local_root: str) -> dict:
 
 
 def _list_all_folder_items(folder_id: str, base: str, token: str) -> tuple:
-    """Return (subfolders, all_files) for any folder. All file types returned."""
+    """Return (subfolders, all_files) for any folder. All file types returned.
+
+    Raises RuntimeError if the listing fails: a folder that looks empty gives wrong sync decisions.
+    """
     headers = {"Authorization": f"Bearer {token}"}
     try:
-        r = requests.get(f"{base}/folders/{folder_id}/items", headers=headers)
+        r = requests.get(f"{base}/folders/{folder_id}/items", headers=headers, timeout=TIMEOUT)
     except Exception as e:
-        logging.warning("Exception listing folder %s: %s", folder_id, e)
-        return [], []
+        raise RuntimeError(f"Could not list Trimble Connect folder {folder_id}: {e}") from e
     if not r.ok:
-        logging.warning("Folder listing failed %s: %s %s", folder_id, r.status_code, r.text[:500])
-        return [], []
+        raise RuntimeError(
+            f"Could not list Trimble Connect folder {folder_id}: HTTP {r.status_code}: {r.text[:200]}"
+        )
     items = r.json()
     subfolders = [i for i in items if i.get("type", "").upper() == "FOLDER"]
     files = [i for i in items if i.get("type", "").upper() == "FILE"]
@@ -292,12 +345,12 @@ def compute_sync_decisions(
 # ---------------------------------------------------------------------------
 
 def upload_file(rel_path: str, local_path: str, folder_id: str, base_url: str,
-                token: str, cfg: dict, dry_run: bool = False) -> "dict | None":
+                token: str, cfg: dict, dry_run: bool = False, get_token=None) -> "dict | None":
     """
     Upload a local file to TC.
     Returns {"tc_file_id": str, "tc_version_id": str} on success.
     Returns None in dry-run.
-    Raises NotImplementedError if file > 5 MB (caught by execute_decisions).
+    Raises NotImplementedError if file > 5 GB (caught by execute_decisions).
     Raises other exceptions on API failure (caught by execute_decisions).
     """
     if dry_run:
@@ -308,7 +361,7 @@ def upload_file(rel_path: str, local_path: str, folder_id: str, base_url: str,
     # Inject the resolved folder_id for this file's actual parent directory.
     upload_cfg = {**cfg, "trimble_connect": {**cfg["trimble_connect"], "folder_id": folder_id}}
 
-    result = upload_ifc(Path(local_path), upload_cfg, token)
+    result = upload_ifc(Path(local_path), upload_cfg, token, get_token=get_token)
     # Commit response uses "id" for file ID. Version field may be "versionId" or "versionNumber"
     # depending on TC API endpoint — try both.
     tc_version_id = result.get("versionId") or result.get("versionNumber", "")
@@ -317,7 +370,7 @@ def upload_file(rel_path: str, local_path: str, folder_id: str, base_url: str,
 
 
 def download_file(rel_path: str, file_id: str, version_id: str, local_path: str,
-                  base_url: str, token: str, dry_run: bool = False) -> None:
+                  base_url: str, token: str, dry_run: bool = False, before_replace=None) -> None:
     if dry_run:
         logging.info("[DRY-RUN] Would download: %s", rel_path)
         return
@@ -325,7 +378,7 @@ def download_file(rel_path: str, file_id: str, version_id: str, local_path: str,
     if download_url is None:
         raise RuntimeError(f"Could not get download URL for {rel_path} (file_id={file_id})")
     file_name = rel_path.rsplit("/", 1)[-1]
-    bytes_written = _download_file(download_url, Path(local_path), file_name)
+    bytes_written = _download_file(download_url, Path(local_path), file_name, before_replace=before_replace)
     logging.info("Downloaded: %s (%d bytes)", rel_path, bytes_written)
 
 
@@ -338,7 +391,7 @@ def create_tc_folder(folder_name: str, parent_folder_id: str, base_url: str,
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     payload = {"name": folder_name, "parentId": parent_folder_id}
     try:
-        r = requests.post(f"{base_url}/folders", headers=headers, json=payload)
+        r = requests.post(f"{base_url}/folders", headers=headers, json=payload, timeout=TIMEOUT)
     except Exception as e:
         logging.error("Exception creating TC folder '%s': %s", folder_name, e)
         raise
@@ -392,14 +445,17 @@ def create_local_dir(dir_path: str, dry_run: bool = False) -> None:
     logging.info("Created local directory: %s", dir_path)
 
 
+def _conflict_path(local_path: str) -> str:
+    p = Path(local_path)
+    date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return str(p.parent / f"{p.stem} (local conflict {date_str}){p.suffix}")
+
+
 def handle_conflict(rel_path: str, local_path: str, file_id: str, version_id: str,
                     base_url: str, token: str, dry_run: bool = False) -> None:
     """Rename local file to '<stem> (local conflict YYYY-MM-DD)<ext>', download TC version."""
-    stem = Path(local_path).stem
-    ext = Path(local_path).suffix
-    date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    conflict_name = f"{stem} (local conflict {date_str}){ext}"
-    conflict_path = str(Path(local_path).parent / conflict_name)
+    conflict_path = _conflict_path(local_path)
+    conflict_name = Path(conflict_path).name
     file_name = rel_path.rsplit("/", 1)[-1]
 
     if dry_run:
@@ -419,7 +475,11 @@ def handle_conflict(rel_path: str, local_path: str, file_id: str, version_id: st
             f"Local copy preserved as: {conflict_name}"
         )
 
-    _download_file(download_url, Path(local_path), file_name)
+    def before_replace():
+        if os.path.exists(local_path):
+            raise FileExistsError("the file was saved again during the download")
+
+    _download_file(download_url, Path(local_path), file_name, before_replace=before_replace)
     logging.info("Downloaded TC version for conflict: %s", rel_path)
 
 
@@ -429,8 +489,15 @@ def handle_conflict(rel_path: str, local_path: str, file_id: str, version_id: st
 
 def execute_decisions(decisions: list, cfg: dict, manifest: dict, token: str, base_url: str,
                       tc_root_folder_id: str, tc_folder_cache: dict,
-                      upload_only: bool, download_only: bool, dry_run: bool) -> dict:
-    """Dispatch each decision. Returns stats dict. Updates manifest in place for uploads."""
+                      upload_only: bool, download_only: bool, dry_run: bool,
+                      get_token=None, on_change=None, local_files: dict = None) -> dict:
+    """Dispatch each decision. Returns stats dict. Updates manifest in place.
+
+    get_token: returns a valid token; asked before each transfer, so a long run survives token expiry.
+    on_change: called after each transferred file, to save the manifest.
+    local_files: the scan the decisions were made from. A local file that differs from it when its
+        download is ready was edited during the run: it is kept as a conflict copy.
+    """
     stats = {
         "uploaded": 0,
         "downloaded": 0,
@@ -441,13 +508,14 @@ def execute_decisions(decisions: list, cfg: dict, manifest: dict, token: str, ba
     }
 
     for action, rel_path, details in decisions:
-
         if action == "upload":
             if download_only:
                 stats["skipped"] += 1
                 continue
             rel_dir = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
             try:
+                if get_token:
+                    token = get_token()
                 parent_folder_id = _ensure_tc_folder_path(
                     rel_dir, tc_root_folder_id, base_url, token, tc_folder_cache, dry_run=dry_run
                 )
@@ -459,6 +527,7 @@ def execute_decisions(decisions: list, cfg: dict, manifest: dict, token: str, ba
                     token,
                     cfg,
                     dry_run=dry_run,
+                    get_token=get_token,
                 )
                 if result:  # None in dry-run — manifest not updated in dry-run
                     manifest["files"][rel_path] = {
@@ -469,9 +538,16 @@ def execute_decisions(decisions: list, cfg: dict, manifest: dict, token: str, ba
                         "last_synced": datetime.now(timezone.utc).isoformat(),
                     }
                 stats["uploaded"] += 1
+                if on_change:
+                    on_change()
             except NotImplementedError:
-                logging.warning("File >5 MB, skipping: %s", rel_path)
+                logging.warning("File >5 GB, skipping: %s", rel_path)
                 stats["large_skipped"] += 1
+            except requests.HTTPError as e:
+                body = e.response.text[:200] if e.response is not None else ""
+                status = e.response.status_code if e.response is not None else "?"
+                logging.error("Upload failed for %s: HTTP %s: %s", rel_path, status, body)
+                stats["errors"] += 1
             except Exception as exc:
                 logging.error("Upload failed for %s: %s", rel_path, exc)
                 stats["errors"] += 1
@@ -481,7 +557,22 @@ def execute_decisions(decisions: list, cfg: dict, manifest: dict, token: str, ba
                 stats["skipped"] += 1
                 continue
             try:
+                if get_token:
+                    token = get_token()
                 local_path = os.path.join(cfg["local_root"], rel_path.replace("/", os.sep))
+                kept = []
+
+                def keep_local_edit():
+                    if local_files is None or not os.path.exists(local_path):
+                        return
+                    st = os.stat(local_path)
+                    seen = local_files.get(rel_path)
+                    if seen is None or (st.st_mtime, st.st_size) != (seen["mtime"], seen["size"]):
+                        kept.append(_conflict_path(local_path))
+                        os.rename(local_path, kept[0])
+                        logging.warning("Conflict: %s was edited during the run, kept as %s",
+                                        rel_path, Path(kept[0]).name)
+
                 download_file(
                     rel_path,
                     details["file_id"],
@@ -490,6 +581,7 @@ def execute_decisions(decisions: list, cfg: dict, manifest: dict, token: str, ba
                     base_url,
                     token,
                     dry_run=dry_run,
+                    before_replace=keep_local_edit,
                 )
                 if not dry_run:
                     st = os.stat(local_path)
@@ -500,7 +592,14 @@ def execute_decisions(decisions: list, cfg: dict, manifest: dict, token: str, ba
                         "local_size": st.st_size,
                         "last_synced": datetime.now(timezone.utc).isoformat(),
                     }
-                stats["downloaded"] += 1
+                stats["conflicts" if kept else "downloaded"] += 1
+                if on_change:
+                    on_change()
+            except requests.HTTPError as e:
+                body = e.response.text[:200] if e.response is not None else ""
+                status = e.response.status_code if e.response is not None else "?"
+                logging.error("Download failed for %s: HTTP %s: %s", rel_path, status, body)
+                stats["errors"] += 1
             except Exception as exc:
                 logging.error("Download failed for %s: %s", rel_path, exc)
                 stats["errors"] += 1
@@ -510,6 +609,8 @@ def execute_decisions(decisions: list, cfg: dict, manifest: dict, token: str, ba
                 stats["skipped"] += 1
                 continue
             try:
+                if get_token:
+                    token = get_token()
                 local_path = os.path.join(cfg["local_root"], rel_path.replace("/", os.sep))
                 handle_conflict(
                     rel_path,
@@ -530,6 +631,13 @@ def execute_decisions(decisions: list, cfg: dict, manifest: dict, token: str, ba
                         "last_synced": datetime.now(timezone.utc).isoformat(),
                     }
                 stats["conflicts"] += 1
+                if on_change:
+                    on_change()
+            except requests.HTTPError as e:
+                body = e.response.text[:200] if e.response is not None else ""
+                status = e.response.status_code if e.response is not None else "?"
+                logging.error("Conflict handling failed for %s: HTTP %s: %s", rel_path, status, body)
+                stats["errors"] += 1
             except Exception as exc:
                 logging.error("Conflict handling failed for %s: %s", rel_path, exc)
                 stats["errors"] += 1
@@ -546,6 +654,8 @@ def execute_decisions(decisions: list, cfg: dict, manifest: dict, token: str, ba
 
 def _print_dry_run_summary(decisions: list, cfg: dict) -> None:
     """Print a human-readable dry-run decision list to stdout."""
+    label = cfg.get("_label", "")
+    prefix = f"[{label}] " if label else ""
     print("")
     print("DRY-RUN — tc-sync decisions")
     print(f"  local_root: {cfg['local_root']}")
@@ -557,13 +667,13 @@ def _print_dry_run_summary(decisions: list, cfg: dict) -> None:
     for action, rel_path, details in decisions:
         counts[action] = counts.get(action, 0) + 1
         if action == "upload":
-            print(f"  UPLOAD   {rel_path}")
+            print(f"  {prefix}UPLOAD   {rel_path}")
         elif action == "download":
-            print(f"  DOWNLOAD {rel_path}")
+            print(f"  {prefix}DOWNLOAD {rel_path}")
         elif action == "conflict":
-            print(f"  CONFLICT {rel_path}  (local changed + TC changed)")
+            print(f"  {prefix}CONFLICT {rel_path}  (local changed + TC changed)")
         elif action == "skip":
-            print(f"  SKIP     {rel_path}")
+            print(f"  {prefix}SKIP     {rel_path}")
 
     print("")
     print(
@@ -602,14 +712,16 @@ def main() -> None:
     parser.add_argument("--config", default="config.json", help="Path to config file")
     parser.add_argument("--dry-run", action="store_true", help="Preview decisions without writing")
     parser.add_argument("--reauth", action="store_true", help="Force re-authentication")
-    parser.add_argument("--upload-only", action="store_true", help="Suppress TC→local direction")
-    parser.add_argument("--download-only", action="store_true", help="Suppress local→TC direction")
+    parser.add_argument("--upload-only", action="store_true", help="Local to TC only")
+    parser.add_argument("--download-only", action="store_true", help="TC to local only")
     parser.add_argument("--force-upload", nargs="*", metavar="FILE", default=None,
                         help="Re-upload FILE(s) ignoring manifest state; use with --all for every local file")
     parser.add_argument("--force-download", nargs="*", metavar="FILE", default=None,
                         help="Re-download FILE(s) ignoring manifest state; use with --all for every TC file")
     parser.add_argument("--all", action="store_true",
                         help="With --force-upload or --force-download: apply to all files (nuclear)")
+    parser.add_argument("--mapping-index", type=int, default=None,
+                        help="Index into config mappings[] array (required for multi-mapping config)")
     args = parser.parse_args()
 
     if args.all and args.force_upload is None and args.force_download is None:
@@ -627,19 +739,54 @@ def main() -> None:
     force_download_all = args.force_download is not None and args.all
     force_download_files = frozenset(args.force_download) if args.force_download else frozenset()
 
-    cfg = load_config(args.config)
+    raw_cfg = load_config(args.config)
+
+    if "mappings" in raw_cfg:
+        if args.mapping_index is None:
+            logging.critical("--mapping-index required for multi-mapping config")
+            sys.exit(1)
+        m = raw_cfg["mappings"][args.mapping_index]
+        cfg = {
+            "local_root":    m["local_folder"],
+            "manifest_path": m["manifest_path"],
+            "log_file":      m["log_file"],
+            "trimble_connect": {
+                **raw_cfg["trimble_connect"],
+                "folder_id":  m["tc_folder_id"],
+                "project_id": raw_cfg["project_id"],
+            },
+            "_label": m["label"],
+        }
+    else:
+        cfg = raw_cfg
 
     client_secret = os.environ.get("TRIMBLE_CLIENT_SECRET")
     if not client_secret:
         logging.critical("TRIMBLE_CLIENT_SECRET environment variable is not set")
         sys.exit(1)
 
-    token = get_valid_token(
-        client_id=cfg["trimble_connect"]["client_id"],
-        client_secret=client_secret,
-        redirect_uri=cfg["trimble_connect"]["redirect_uri"],
-        force_reauth=args.reauth,
-    )
+    if not args.dry_run:
+        lock = lock_run(cfg["manifest_path"])  # held until the process ends
+        if lock is None:
+            logging.critical("Nothing was synced. This folder pair is already being synced.")
+            sys.exit(1)
+
+    def get_token(force_reauth: bool = False, interactive: bool = True) -> str:
+        return get_valid_token(
+            client_id=cfg["trimble_connect"]["client_id"],
+            client_secret=client_secret,
+            redirect_uri=cfg["trimble_connect"]["redirect_uri"],
+            force_reauth=force_reauth,
+            interactive=interactive,
+        )
+
+    def save_progress() -> None:
+        try:
+            save_manifest(manifest, cfg["manifest_path"])
+        except OSError as e:
+            logging.warning("Could not save the sync history now, trying again after the next file: %s", e)
+
+    token = get_token(args.reauth)
     base_url, region = _get_regional_base_url(cfg["trimble_connect"]["project_id"], token)
     logging.info("Connected to TC region: %s", region)
 
@@ -653,7 +800,11 @@ def main() -> None:
     logging.info("Local files found: %d", len(local_files))
 
     tc_root_folder = cfg["trimble_connect"].get("folder_id") or _get_project_root_folder(cfg, token)
-    tc_files, tc_folder_cache = walk_tc_tree(tc_root_folder, base_url, token)
+    try:
+        tc_files, tc_folder_cache = walk_tc_tree(tc_root_folder, base_url, token)
+    except RuntimeError as e:
+        logging.critical("Nothing was synced. %s", e)
+        sys.exit(1)
     tc_folder_cache[""] = tc_root_folder
     logging.info("TC files found: %d", len(tc_files))
 
@@ -686,6 +837,9 @@ def main() -> None:
             upload_only=args.upload_only,
             download_only=args.download_only,
             dry_run=False,
+            get_token=lambda: get_token(interactive=False),
+            on_change=save_progress,
+            local_files=local_files,
         )
         if not args.upload_only:
             for rel_dir in sorted(tc_folder_cache):
@@ -696,9 +850,9 @@ def main() -> None:
                     os.makedirs(local_dir, exist_ok=True)
                     logging.info("Created local directory: %s", rel_dir)
         logging.info("Sync complete: %s", stats)
-        save_manifest(manifest, cfg["manifest_path"])
         mode = "upload-only" if args.upload_only else "download-only" if args.download_only else "full"
         write_run_log(cfg, stats, mode)
+        save_manifest(manifest, cfg["manifest_path"])
 
 
 if __name__ == "__main__":

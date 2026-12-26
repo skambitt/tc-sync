@@ -19,6 +19,7 @@ import http.server
 import json
 import os
 import secrets
+import time
 import urllib.parse
 import webbrowser
 from datetime import datetime, timedelta, timezone
@@ -26,8 +27,16 @@ from pathlib import Path
 
 import requests
 
+__version__ = "1.2"
+
 SCRIPT_DIR  = Path(__file__).parent
 TOKENS_FILE = Path.home() / ".gis_to_bim" / "tokens.json"
+
+# (connect, read) in seconds. Without it a dead connection hangs forever.
+TIMEOUT = (15, 300)
+
+# Trimble's limit for one upload in one piece; it must finish within 90 minutes.
+MAX_UPLOAD_BYTES = 5 * 1024 ** 3
 
 _AUTH_URL  = "https://id.trimble.com/oauth/authorize"
 _TOKEN_URL = "https://id.trimble.com/oauth/token"
@@ -72,29 +81,39 @@ def _token_valid(tokens: dict) -> bool:
         return False
 
 
-def _parse_token_response(data: dict) -> dict:
+def _parse_token_response(data: dict, previous_refresh_token: str = "") -> dict:
+    # A refresh response does not always repeat the refresh_token. Keep the old one
+    # then: saving an empty one would force the user to sign in again.
     expires_in = int(data.get("expires_in", 3600))
     expires_at = (datetime.now(timezone.utc) + timedelta(seconds=expires_in)).isoformat()
     return {
         "access_token":  data["access_token"],
-        "refresh_token": data.get("refresh_token", ""),
+        "refresh_token": data.get("refresh_token") or previous_refresh_token,
         "expires_at":    expires_at,
     }
 
 
+class SignInExpired(RuntimeError):
+    """Trimble refused the refresh token: the user must sign in again."""
+
+
 def _refresh_tokens(tokens: dict, client_id: str, client_secret: str) -> dict:
-    resp = requests.post(_TOKEN_URL, data={
-        "grant_type":    "refresh_token",
-        "refresh_token": tokens["refresh_token"],
-        "client_id":     client_id,
-        "client_secret": client_secret,
-    })
+    try:
+        resp = requests.post(_TOKEN_URL, data={
+            "grant_type":    "refresh_token",
+            "refresh_token": tokens["refresh_token"],
+            "client_id":     client_id,
+            "client_secret": client_secret,
+        }, timeout=TIMEOUT)
+    except requests.RequestException as e:
+        raise RuntimeError(f"Token refresh failed: {e}") from e
     if not resp.ok:
-        raise RuntimeError(
+        error = SignInExpired if resp.status_code in (400, 401) else RuntimeError
+        raise error(
             f"Token refresh failed ({resp.status_code}).\n"
             f"Run with --reauth to re-authenticate."
         )
-    return _parse_token_response(resp.json())
+    return _parse_token_response(resp.json(), previous_refresh_token=tokens["refresh_token"])
 
 
 # ---------------------------------------------------------------------------
@@ -159,7 +178,7 @@ def _interactive_auth(client_id: str, client_secret: str, redirect_uri: str) -> 
         "client_id":     client_id,
         "client_secret": client_secret,
         "code_verifier": verifier,
-    })
+    }, timeout=TIMEOUT)
     if not resp.ok:
         raise RuntimeError(
             f"Token exchange failed ({resp.status_code}): {resp.text}"
@@ -176,7 +195,7 @@ def _interactive_auth(client_id: str, client_secret: str, redirect_uri: str) -> 
 # ---------------------------------------------------------------------------
 
 def get_valid_token(client_id: str, client_secret: str, redirect_uri: str,
-                    force_reauth: bool = False) -> str:
+                    force_reauth: bool = False, interactive: bool = True) -> str:
     """Return a valid access token, refreshing or re-authenticating as needed.
 
     Args:
@@ -184,6 +203,7 @@ def get_valid_token(client_id: str, client_secret: str, redirect_uri: str,
         client_secret: TRIMBLE_CLIENT_SECRET.
         redirect_uri: OAuth redirect URI from config.
         force_reauth: Discard cached tokens and run interactive auth.
+        interactive: Open the browser if the user must sign in. False in the middle of a run.
     Returns:
         Valid access token string.
     Raises:
@@ -198,13 +218,23 @@ def get_valid_token(client_id: str, client_secret: str, redirect_uri: str,
         return tokens["access_token"]
 
     if tokens.get("refresh_token"):
-        try:
-            tokens = _refresh_tokens(tokens, client_id, client_secret)
-            _save_tokens(tokens)
-            return tokens["access_token"]
-        except RuntimeError:
-            TOKENS_FILE.unlink(missing_ok=True)
+        for wait in (2, 5, None):
+            try:
+                tokens = _refresh_tokens(tokens, client_id, client_secret)
+                _save_tokens(tokens)
+                return tokens["access_token"]
+            except SignInExpired:
+                if not interactive:
+                    raise
+                TOKENS_FILE.unlink(missing_ok=True)
+                break
+            except RuntimeError:  # network or server trouble: the saved sign-in is still good
+                if wait is None:
+                    raise
+                time.sleep(wait)
 
+    if not interactive:
+        raise SignInExpired("Not signed in to Trimble Connect. Run with --reauth.")
     tokens = _interactive_auth(client_id, client_secret, redirect_uri)
     return tokens["access_token"]
 
@@ -225,7 +255,7 @@ def _get_regional_base_url(project_id: str, token: str) -> tuple:
     """
     headers = {"Authorization": f"Bearer {token}"}
     try:
-        r = requests.get(f"{_MASTER_BASE}/regions", headers=headers)
+        r = requests.get(f"{_MASTER_BASE}/regions", headers=headers, timeout=TIMEOUT)
         regions = r.json()
 
         for region in regions:
@@ -235,7 +265,7 @@ def _get_regional_base_url(project_id: str, token: str) -> tuple:
             base = origin + "/tc/api/2.0"
             if not origin:
                 continue
-            r = requests.get(f"{base}/projects/{project_id}", headers=headers)
+            r = requests.get(f"{base}/projects/{project_id}", headers=headers, timeout=TIMEOUT)
             if r.status_code == 200:
                 region_name = region.get("location", "").capitalize()
                 return region["tc-api"].rstrip("/"), region_name
@@ -249,25 +279,26 @@ def _get_regional_base_url(project_id: str, token: str) -> tuple:
 # Upload — public entry point
 # ---------------------------------------------------------------------------
 
-def upload_ifc(ifc_path: Path, config: dict, token: str) -> dict:
+def upload_ifc(ifc_path: Path, config: dict, token: str, get_token=None) -> dict:
     """Upload an IFC file to Trimble Connect using the three-step initiate/upload/commit flow.
 
     Args:
         ifc_path: Path to the IFC file.
         config: Loaded config dict with trimble_connect section.
         token: Valid access token.
+        get_token: Optional function that returns a valid token. Called after the transfer, since
+            the first token can expire during a long upload.
     Returns:
         Commit response dict from the API.
     Raises:
         RuntimeError with plain-language message on failure.
-        NotImplementedError for files over 5 MB (multipart not yet implemented).
+        NotImplementedError for files over 5 GB (multipart not implemented).
     """
     file_size = ifc_path.stat().st_size
-    if file_size > 5 * 1024 * 1024:
+    if file_size > MAX_UPLOAD_BYTES:
         raise NotImplementedError(
-            f"File is {file_size / 1024 / 1024:.1f} MB. "
-            "Multipart upload not yet implemented. "
-            "Files over 5 MB require chunked upload."
+            f"File is {file_size / 1024 ** 3:.1f} GB. Files over 5 GB need multipart upload, "
+            "which is not implemented."
         )
 
     tc         = config["trimble_connect"]
@@ -277,7 +308,7 @@ def upload_ifc(ifc_path: Path, config: dict, token: str) -> dict:
     auth       = {"Authorization": f"Bearer {token}"}
 
     try:
-        proj_resp    = requests.get(f"{base}/projects/{project_id}", headers=auth)
+        proj_resp    = requests.get(f"{base}/projects/{project_id}", headers=auth, timeout=TIMEOUT)
         project_name = proj_resp.json().get("name", project_id) if proj_resp.ok else project_id
     except Exception:
         project_name = project_id
@@ -293,6 +324,7 @@ def upload_ifc(ifc_path: Path, config: dict, token: str) -> dict:
         json={"parentId":   folder_id,
               "parentType": "FOLDER",
               "name":       ifc_path.name},
+        timeout=TIMEOUT,
     )
     if not init_resp.ok:
         raise RuntimeError(
@@ -305,25 +337,29 @@ def upload_ifc(ifc_path: Path, config: dict, token: str) -> dict:
 
     # Step 2 — Upload raw bytes to pre-signed S3 URL (no Authorization header)
     try:
-        file_data = ifc_path.read_bytes()
+        f = open(ifc_path, "rb")
     except OSError as e:
         raise RuntimeError(f"Could not read '{ifc_path.name}': {e}")
-
-    s3_resp = requests.put(
-        upload_url,
-        headers={"Content-Type": "application/octet-stream"},
-        data=file_data,
-    )
+    with f:
+        s3_resp = requests.put(
+            upload_url,
+            headers={"Content-Type": "application/octet-stream"},
+            data=f if file_size else b"",  # streamed; requests sends an empty file object chunked, which S3 refuses
+            timeout=(60, 300),
+        )
     if not s3_resp.ok:
         raise RuntimeError(
             f"S3 upload failed ({s3_resp.status_code}): {s3_resp.text}"
         )
 
     # Step 3 — Commit
+    if get_token:
+        auth = {"Authorization": f"Bearer {get_token()}"}
     commit_resp = requests.post(
         f"{base}/files/fs/commit",
         headers={**auth, "Content-Type": "application/json"},
         json={"uploadId": upload_id},
+        timeout=TIMEOUT,
     )
     if commit_resp.status_code != 201:
         raise RuntimeError(
@@ -433,7 +469,8 @@ def main() -> None:
         raise SystemExit(1)
 
     try:
-        upload_ifc(ifc_path, config, token)
+        upload_ifc(ifc_path, config, token, get_token=lambda: get_valid_token(
+            client_id, client_secret, redirect_uri, interactive=False))
     except RuntimeError as e:
         print(f"\nERROR: {e}")
         raise SystemExit(1)
